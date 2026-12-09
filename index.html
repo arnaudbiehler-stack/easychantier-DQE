@@ -151,6 +151,7 @@ a{color:var(--copper);}
   </div>
   <div class="tabs" id="lotTabs"></div>
   <button class="btn btn-sm" onclick="openLotsModal()" title="Ajouter, renommer ou supprimer des lots">⚙ Lots</button>
+  <button class="btn btn-sm" onclick="openCatalogAllModal()" title="Voir et modifier tout le catalogue produits, tous lots confondus">📚 Catalogue</button>
   <div class="spacer"></div>
   <div class="status-line" id="cloudStatus" style="margin:0;max-width:320px;"><span class="dot" id="cloudDot"></span><span id="cloudLabel" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="Connexion...">Connexion...</span></div>
   <button class="btn btn-sm" onclick="openShareModal()" title="Exporter / importer toutes les données pour les partager">⇅ Partager</button>
@@ -241,6 +242,18 @@ a{color:var(--copper);}
     <div class="modal-actions">
       <button class="btn" onclick="closeModal('catModal')">Annuler</button>
       <button class="btn btn-primary" id="catSaveBtn" onclick="createCatalogItem()">Ajouter</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: catalogue complet (tous les lots, partage par tous les clients) -->
+<div class="modal-bg" id="catalogAllModal" style="z-index:95;">
+  <div class="modal" style="max-width:760px;">
+    <h3>📚 Catalogue complet</h3>
+    <div class="hint" style="margin-bottom:14px;">Ce catalogue est unique et partagé par tous les clients : un produit ajouté, modifié ou supprimé ici (ou depuis l'onglet d'un lot) l'est pour tout le monde.</div>
+    <div id="catalogAllList"></div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal('catalogAllModal')">Fermer</button>
     </div>
   </div>
 </div>
@@ -514,22 +527,49 @@ function defaultLotData(){
   return {hauteur: 3.0, planName:'', planDataUrl:'', items:[], notes:[]};
 }
 function newClientData(){
-  const d = {lotDefs: DEFAULT_LOTS.map(l=>({...l})), lots:{}, catalog:{}, clauses:{}};
+  // Le catalogue produits n'est PAS stocke ici : depuis la v4.4 c'est un catalogue unique,
+  // partage par tous les clients de l'espace de travail (voir state.catalog / getCatalog()).
+  const d = {lotDefs: DEFAULT_LOTS.map(l=>({...l})), lots:{}, clauses:{}};
   d.lotDefs.forEach(l => {
     d.lots[l.key] = defaultLotData();
-    d.catalog[l.key] = (DEFAULT_CATALOG[l.key]||[]).map((p,i)=>({id:l.key+'_'+i, ...p}));
     d.clauses[l.key] = (DEFAULT_CLAUSES[l.key]||[]).map((c,i)=>({id:l.key+'_cl_'+i, ...c}));
   });
   return d;
 }
+// Catalogue produits GLOBAL (partage par tous les clients). Cree a la demande pour un lot
+// donne, pre-rempli avec le catalogue par defaut de ce lot la toute premiere fois.
+function getCatalog(lotKey){
+  if(!state.catalog) state.catalog = {};
+  if(!state.catalog[lotKey]) state.catalog[lotKey] = (DEFAULT_CATALOG[lotKey]||[]).map((p,i)=>({id:lotKey+'_'+i, ...p}));
+  return state.catalog[lotKey];
+}
+// Migration : avant la v4.4, chaque client avait sa propre copie du catalogue (un produit
+// ajoute sur un chantier ne se retrouvait donc pas sur les autres). On fusionne une bonne
+// fois pour toutes les catalogues deja presents dans chaque client dans un catalogue global
+// unique, sans rien perdre (les doublons exacts nom+unite+pu ne sont ajoutes qu'une fois).
+function migrateCatalogToGlobal(s){
+  if(s.catalog) return; // deja migre
+  s.catalog = {};
+  Object.keys(s.data||{}).forEach(clientId=>{
+    const cd = s.data[clientId];
+    if(!cd || !cd.catalog) return;
+    Object.keys(cd.catalog).forEach(lotKey=>{
+      if(!s.catalog[lotKey]) s.catalog[lotKey] = [];
+      (cd.catalog[lotKey]||[]).forEach(item=>{
+        const already = s.catalog[lotKey].some(ex=> ex.nom===item.nom && ex.unite===item.unite && Number(ex.pu)===Number(item.pu));
+        if(!already) s.catalog[lotKey].push(item);
+      });
+    });
+  });
+}
 function loadState(){
   try{
     const raw = localStorage.getItem(STORE_KEY);
-    if(raw) return JSON.parse(raw);
+    if(raw){ const s = JSON.parse(raw); migrateCatalogToGlobal(s); return s; }
   }catch(e){}
   return {
     settings:{model:'claude-sonnet-5-5'},
-    clients:[], currentClientId:null, data:{}
+    clients:[], currentClientId:null, data:{}, catalog:{}
   };
 }
 // Enregistre dans le navigateur (cache local) ET programme un envoi vers le serveur partage.
@@ -598,6 +638,7 @@ async function loadFromServer(initial){
       applyingRemoteChange = true;
       const keepModel = state.settings && state.settings.model;
       state = json.data;
+      migrateCatalogToGlobal(state);
       if(!state.settings) state.settings = {};
       if(!state.settings.model) state.settings.model = keepModel || 'claude-sonnet-5-5';
       saveLocalOnly();
@@ -861,7 +902,7 @@ function renderLotPanel(wrap, lotKey){
   const lot = currentLots().find(l=>l.key===lotKey);
   const data = currentData();
   const lotData = data.lots[lotKey];
-  const catalog = data.catalog[lotKey];
+  const catalog = getCatalog(lotKey);
 
   // Carte upload / analyse IA
   const card1 = document.createElement('div');
@@ -987,7 +1028,7 @@ function renderRows(lotKey){
   if(!tbody) return;
   const data = currentData();
   const items = data.lots[lotKey].items;
-  const catalog = data.catalog[lotKey];
+  const catalog = getCatalog(lotKey);
   tbody.innerHTML = '';
   if(items.length===0){
     tbody.innerHTML = '<tr><td colspan="9"><div class="empty">Aucune ligne pour l\'instant. Analysez un plan avec l\'IA, ou ajoutez une ligne manuellement.</div></td></tr>';
@@ -1039,7 +1080,7 @@ function updateItem(lotKey, idx, field, value){
 function linkProduct(lotKey, idx, produitId){
   const data = currentData();
   const items = data.lots[lotKey].items;
-  const cat = data.catalog[lotKey].find(c=>c.id===produitId);
+  const cat = getCatalog(lotKey).find(c=>c.id===produitId);
   items[idx].produitId = produitId || null;
   if(cat){
     items[idx].pu = cat.pu;
@@ -1134,13 +1175,9 @@ function refreshCountPill(lotKey){
   renderTabs();
 }
 
-/* ---------- catalogue ---------- */
-function renderCatalog(lotKey){
-  const el = document.getElementById('catalog_'+lotKey);
-  const catalog = currentData().catalog[lotKey];
-  if(!el) return;
-  if(catalog.length===0){ el.innerHTML = '<div class="empty">Catalogue vide.</div>'; return; }
-  el.innerHTML = catalog.map(c=>`
+/* ---------- catalogue (GLOBAL, partage par tous les clients - voir getCatalog()) ---------- */
+function catalogCardHtml(lotKey, c){
+  return `
     <div class="cat-card">
       <div class="cn">${escapeHtml(c.nom)}</div>
       <div class="cd">${escapeHtml(c.description||'')}</div>
@@ -1149,14 +1186,47 @@ function renderCatalog(lotKey){
         <button class="btn btn-sm" onclick="openCatModal('${lotKey}','${c.id}')">Modifier</button>
         <button class="btn btn-sm btn-danger" onclick="deleteCatalogItem('${lotKey}','${c.id}')">Supprimer</button>
       </div>
-    </div>`).join('');
+    </div>`;
+}
+function renderCatalog(lotKey){
+  const el = document.getElementById('catalog_'+lotKey);
+  if(!el) return;
+  const catalog = getCatalog(lotKey);
+  if(catalog.length===0){ el.innerHTML = '<div class="empty">Catalogue vide.</div>'; return; }
+  el.innerHTML = catalog.map(c=>catalogCardHtml(lotKey,c)).join('');
+}
+// Vue "Catalogue" globale : liste TOUT le catalogue (tous les lots, tous les clients confondus
+// puisqu'il est desormais partage), avec Modifier/Supprimer directement depuis cette fenetre.
+function openCatalogAllModal(){
+  renderCatalogAll();
+  document.getElementById('catalogAllModal').classList.add('show');
+}
+function lotLabel(lotKey){
+  const fromCurrent = currentLots().find(l=>l.key===lotKey);
+  if(fromCurrent) return fromCurrent.label;
+  const fromDefault = DEFAULT_LOTS.find(l=>l.key===lotKey);
+  return fromDefault ? fromDefault.label : lotKey;
+}
+function renderCatalogAll(){
+  const el = document.getElementById('catalogAllList');
+  if(!el) return;
+  const keys = Object.keys(state.catalog||{}).filter(k=>(state.catalog[k]||[]).length>0);
+  if(keys.length===0){ el.innerHTML = '<div class="empty">Catalogue vide pour l\'instant. Ajoutez des produits depuis l\'onglet d\'un lot ("+ Ajouter un produit au catalogue").</div>'; return; }
+  keys.sort((a,b)=> lotLabel(a).localeCompare(lotLabel(b)));
+  el.innerHTML = keys.map(lotKey=>{
+    const catalog = getCatalog(lotKey);
+    return `<div style="margin-bottom:20px;">
+      <div style="font-weight:700;font-size:13px;margin-bottom:8px;">${escapeHtml(lotLabel(lotKey))} <span class="count-pill">${catalog.length}</span></div>
+      <div class="catalog-grid">${catalog.map(c=>catalogCardHtml(lotKey,c)).join('')}</div>
+    </div>`;
+  }).join('');
 }
 let catModalLot = null;
 let catModalEditId = null; // null = creation d'un nouveau produit ; sinon id du produit en cours de modification
 function openCatModal(lotKey, editId){
   catModalLot = lotKey;
   catModalEditId = editId || null;
-  const existing = catModalEditId ? currentData().catalog[lotKey].find(c=>c.id===catModalEditId) : null;
+  const existing = catModalEditId ? getCatalog(lotKey).find(c=>c.id===catModalEditId) : null;
   document.getElementById('catModalTitle').textContent = existing ? 'Modifier le produit' : 'Ajouter au catalogue';
   document.getElementById('catSaveBtn').textContent = existing ? 'Enregistrer' : 'Ajouter';
   document.getElementById('catNom').value = existing ? existing.nom : '';
@@ -1171,7 +1241,7 @@ function createCatalogItem(){
   const unite = document.getElementById('catUnite').value.trim() || 'u';
   const pu = parseFloat(document.getElementById('catPu').value)||0;
   const description = document.getElementById('catDesc').value.trim();
-  const catalog = currentData().catalog[catModalLot];
+  const catalog = getCatalog(catModalLot);
   if(catModalEditId){
     const item = catalog.find(c=>c.id===catModalEditId);
     if(item){ item.nom = nom; item.unite = unite; item.pu = pu; item.description = description; }
@@ -1181,12 +1251,14 @@ function createCatalogItem(){
   saveState();
   closeModal('catModal');
   renderCatalog(catModalLot);
+  renderCatalogAll();
 }
 function deleteCatalogItem(lotKey, id){
-  const data = currentData();
-  data.catalog[lotKey] = data.catalog[lotKey].filter(c=>c.id!==id);
+  if(!confirm('Supprimer ce produit du catalogue ? Il est partagé par tous les clients : il disparaîtra partout (les lignes de métré déjà créées à partir de lui ne sont pas supprimées).')) return;
+  state.catalog[lotKey] = getCatalog(lotKey).filter(c=>c.id!==id);
   saveState();
   renderCatalog(lotKey);
+  renderCatalogAll();
 }
 
 /* ---------- bibliotheque de clauses CCTP ---------- */
@@ -1287,7 +1359,7 @@ function addLot(){
   if(data.lotDefs.some(l=>l.key===key)) key = key + '_' + Date.now().toString().slice(-5);
   data.lotDefs.push({key, label:nom, unit_default:unite, custom:true, promptExtra});
   data.lots[key] = defaultLotData();
-  data.catalog[key] = [];
+  getCatalog(key); // initialise une entree de catalogue (global) vide pour ce nouveau lot
   data.clauses[key] = [];
   saveState();
   activeLot = key;
@@ -1301,10 +1373,9 @@ function deleteLot(key){
   const data = currentData();
   const lot = data.lotDefs.find(l=>l.key===key);
   if(!lot) return;
-  if(!confirm('Supprimer le lot "'+lot.label+'" et toutes ses données (plan, métré, catalogue) pour ce client ? Cette action est irréversible.')) return;
+  if(!confirm('Supprimer le lot "'+lot.label+'" et ses données (plan, métré) pour ce client ? Le catalogue de ce lot n\'est pas supprimé (il est partagé avec les autres clients). Cette action est irréversible.')) return;
   data.lotDefs = data.lotDefs.filter(l=>l.key!==key);
   delete data.lots[key];
-  delete data.catalog[key];
   delete data.clauses[key];
   if(activeLot===key) activeLot = data.lotDefs.length ? data.lotDefs[0].key : RECAP_KEY;
   saveState();
@@ -1353,7 +1424,7 @@ async function analyzePlan(lotKey){
       const apercu = (textOut||'').trim().slice(0,180).replace(/\s+/g,' ');
       throw new Error('Réponse IA non structurée (JSON introuvable). Début de la réponse de l\'IA : "' + (apercu || '(réponse vide)') + '" — réessayez, ou changez de modèle dans les paramètres.');
     }
-    const catalog = data.catalog[lotKey];
+    const catalog = getCatalog(lotKey);
     parsed.items.forEach(it=>{
       // tente de rattacher automatiquement a un produit du catalogue si nom proche
       const match = catalog.find(c=> (it.element||'').toLowerCase().includes(c.nom.toLowerCase()) || c.nom.toLowerCase().includes((it.element||'').toLowerCase()));
