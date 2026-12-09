@@ -228,10 +228,10 @@ a{color:var(--copper);}
   </div>
 </div>
 
-<!-- Modal: nouveau produit catalogue -->
+<!-- Modal: nouveau produit catalogue / modification -->
 <div class="modal-bg" id="catModal">
   <div class="modal">
-    <h3>Ajouter au catalogue</h3>
+    <h3 id="catModalTitle">Ajouter au catalogue</h3>
     <div class="field"><label>Désignation</label><input id="catNom" placeholder="ex: Plaque BA13 hydrofuge"></div>
     <div class="field-row">
       <div class="field"><label>Unité</label><input id="catUnite" placeholder="m², u, ml..."></div>
@@ -240,7 +240,7 @@ a{color:var(--copper);}
     <div class="field"><label>Description CCTP par défaut</label><textarea id="catDesc" rows="3" placeholder="Description technique type CCTP..."></textarea></div>
     <div class="modal-actions">
       <button class="btn" onclick="closeModal('catModal')">Annuler</button>
-      <button class="btn btn-primary" onclick="createCatalogItem()">Ajouter</button>
+      <button class="btn btn-primary" id="catSaveBtn" onclick="createCatalogItem()">Ajouter</button>
     </div>
   </div>
 </div>
@@ -1103,17 +1103,23 @@ function renderCatalog(lotKey){
       <div class="cd">${escapeHtml(c.description||'')}</div>
       <div class="cp">${fmt(c.pu)} <span class="cu">/ ${escapeHtml(c.unite)}</span></div>
       <div class="cat-card-actions">
-        <button class="btn btn-sm" onclick="deleteCatalogItem('${lotKey}','${c.id}')">Supprimer</button>
+        <button class="btn btn-sm" onclick="openCatModal('${lotKey}','${c.id}')">Modifier</button>
+        <button class="btn btn-sm btn-danger" onclick="deleteCatalogItem('${lotKey}','${c.id}')">Supprimer</button>
       </div>
     </div>`).join('');
 }
 let catModalLot = null;
-function openCatModal(lotKey){
+let catModalEditId = null; // null = creation d'un nouveau produit ; sinon id du produit en cours de modification
+function openCatModal(lotKey, editId){
   catModalLot = lotKey;
-  document.getElementById('catNom').value='';
-  document.getElementById('catUnite').value='';
-  document.getElementById('catPu').value='';
-  document.getElementById('catDesc').value='';
+  catModalEditId = editId || null;
+  const existing = catModalEditId ? currentData().catalog[lotKey].find(c=>c.id===catModalEditId) : null;
+  document.getElementById('catModalTitle').textContent = existing ? 'Modifier le produit' : 'Ajouter au catalogue';
+  document.getElementById('catSaveBtn').textContent = existing ? 'Enregistrer' : 'Ajouter';
+  document.getElementById('catNom').value = existing ? existing.nom : '';
+  document.getElementById('catUnite').value = existing ? existing.unite : '';
+  document.getElementById('catPu').value = existing ? existing.pu : '';
+  document.getElementById('catDesc').value = existing ? (existing.description||'') : '';
   document.getElementById('catModal').classList.add('show');
 }
 function createCatalogItem(){
@@ -1123,7 +1129,12 @@ function createCatalogItem(){
   const pu = parseFloat(document.getElementById('catPu').value)||0;
   const description = document.getElementById('catDesc').value.trim();
   const catalog = currentData().catalog[catModalLot];
-  catalog.push({id: catModalLot+'_'+Date.now(), nom, unite, pu, description});
+  if(catModalEditId){
+    const item = catalog.find(c=>c.id===catModalEditId);
+    if(item){ item.nom = nom; item.unite = unite; item.pu = pu; item.description = description; }
+  } else {
+    catalog.push({id: catModalLot+'_'+Date.now(), nom, unite, pu, description});
+  }
   saveState();
   closeModal('catModal');
   renderCatalog(catModalLot);
