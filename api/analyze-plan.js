@@ -39,10 +39,10 @@ module.exports = async (req, res) => {
       body: JSON.stringify({
         model: model || 'claude-sonnet-5-5',
         // Les modeles recents (ex: claude-sonnet-5-5) acceptent jusqu'a 128 000 tokens de
-        // reponse sur un appel standard, sans en-tete beta particulier. 16000 laisse une tres
-        // large marge pour un metre complet (plan avec beaucoup de pieces/elements) tout en
-        // evitant les reponses JSON tronquees rencontrees avec l'ancienne limite de 4096.
-        max_tokens: 16000,
+        // reponse sur un appel standard, sans en-tete beta particulier. On monte ici au
+        // plafond maximal pour laisser le maximum de marge possible, meme sur un plan tres
+        // dense (beaucoup de pieces/elements) - evite les reponses JSON tronquees.
+        max_tokens: 64000,
         messages: [{
           role: 'user',
           content: [
@@ -64,3 +64,10 @@ module.exports = async (req, res) => {
     res.status(500).json({ error: 'proxy_failed', message: String(err && err.message || err) });
   }
 };
+
+// Un plan tres dense (beaucoup de pieces/elements) peut demander plus de temps a l'IA pour
+// generer une reponse complete. Sans ce reglage, Vercel coupe la fonction au bout de 10s
+// par defaut (plan Hobby), ce qui provoquerait une erreur de timeout avant meme que la
+// reponse de l'IA ne soit terminee. 60s est le maximum autorise sur un plan Hobby ; sur un
+// plan Pro cette meme valeur reste valide (et peut etre augmentee si besoin).
+module.exports.config = { maxDuration: 60 };
