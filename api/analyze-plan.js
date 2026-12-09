@@ -37,8 +37,12 @@ module.exports = async (req, res) => {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: model || 'claude-sonnet-4-5-20250929',
-        max_tokens: 4096,
+        model: model || 'claude-sonnet-5-5',
+        // Les modeles recents (ex: claude-sonnet-5-5) acceptent jusqu'a 128 000 tokens de
+        // reponse sur un appel standard, sans en-tete beta particulier. 16000 laisse une tres
+        // large marge pour un metre complet (plan avec beaucoup de pieces/elements) tout en
+        // evitant les reponses JSON tronquees rencontrees avec l'ancienne limite de 4096.
+        max_tokens: 16000,
         messages: [{
           role: 'user',
           content: [
