@@ -418,7 +418,7 @@ Réponds UNIQUEMENT avec un bloc JSON (rien avant, rien après), au format stric
 }
 Règles :
 - "quantite" est un nombre (pas de texte, pas d'unité dedans).
-- Une ligne par (pièce, élément) - ne fusionne pas des éléments différents sur une même ligne.
+- Un SEUL élément de "items" par couple (pièce, élément) : si le même type d'élément apparaît plusieurs fois dans la même pièce (ex : 3 prises de courant dans le Salon, 2 occurrences du même symbole détectées séparément sur le plan), additionne-les dans UNE SEULE ligne avec la quantité totale - ne crée jamais deux lignes distinctes pour le même couple (pièce, élément). Inversement, ne fusionne pas des éléments de nature différente sur une même ligne (ex : ne mélange pas "Prise" et "Interrupteur" même s'ils sont dans la même pièce).
 - Le champ "notes" contient les points de vigilance globaux (cotes manquantes, éléments illisibles, hypothèses fortes).
 - N'ajoute aucun texte hors de ce JSON.
 
@@ -904,7 +904,10 @@ function renderLotPanel(wrap, lotKey){
       <tbody id="tbody_${lotKey}"></tbody>
     </table></div>
     <div class="table-foot">
-      <button class="btn btn-sm" onclick="addRow('${lotKey}')">+ Ajouter une ligne</button>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-sm" onclick="addRow('${lotKey}')">+ Ajouter une ligne</button>
+        <button class="btn btn-sm" onclick="mergeDuplicateRows('${lotKey}')" title="Regroupe les lignes qui ont la même pièce, le même élément et la même unité en une seule ligne (quantités additionnées)">⇄ Fusionner les doublons</button>
+      </div>
       <div class="total-line"><span>Total HT ${lot.label}</span>${fmt(lotTotal(lotKey))}</div>
     </div>`;
   wrap.appendChild(card2);
@@ -1074,6 +1077,46 @@ function deleteRow(lotKey, idx){
   renderRows(lotKey);
   refreshTotalLine(lotKey);
   refreshCountPill(lotKey);
+}
+// Regroupe les lignes qui partagent la meme piece + le meme element + la meme unite
+// (comparaison insensible a la casse/aux espaces) en une seule ligne dont la quantite est
+// la somme des quantites du groupe. Utile quand l'IA (ou plusieurs analyses successives du
+// meme plan) a cree plusieurs lignes distinctes pour un element qui aurait du etre compte
+// une seule fois avec une quantite totale.
+function mergeDuplicateRows(lotKey){
+  const lotData = currentData().lots[lotKey];
+  const items = lotData.items;
+  const groups = new Map(); // cle normalisee -> indices des lignes du groupe
+  items.forEach((it, idx)=>{
+    const key = [ (it.piece||'').trim().toLowerCase(), (it.element||'').trim().toLowerCase(), (it.unite||'').trim().toLowerCase() ].join('||');
+    if(!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(idx);
+  });
+  const toMerge = Array.from(groups.values()).filter(idxs=>idxs.length>1);
+  if(toMerge.length===0){ alert("Aucun doublon trouvé (même pièce + même élément + même unité) dans ce lot."); return; }
+  const nbLignesFusionnees = toMerge.reduce((a,g)=>a+g.length,0);
+  if(!confirm('Regrouper ' + nbLignesFusionnees + ' lignes en ' + toMerge.length + ' ligne(s) ? Les quantités seront additionnées, les descriptions différentes seront concaténées. Cette action est irréversible (mais vous pouvez toujours ajuster ensuite manuellement).')) return;
+  const toDeleteIdx = new Set();
+  toMerge.forEach(idxs=>{
+    const first = items[idxs[0]];
+    let totalQte = 0;
+    const descriptions = [];
+    idxs.forEach(i=>{
+      totalQte += Number(items[i].quantite)||0;
+      const d = (items[i].description||'').trim();
+      if(d && !descriptions.includes(d)) descriptions.push(d);
+      if(i !== idxs[0]) toDeleteIdx.add(i);
+    });
+    first.quantite = totalQte;
+    first.description = descriptions.join('\n\n');
+  });
+  lotData.items = items.filter((it, idx)=>!toDeleteIdx.has(idx));
+  saveState();
+  renderRows(lotKey);
+  renderNotes(lotKey);
+  refreshTotalLine(lotKey);
+  refreshCountPill(lotKey);
+  alert(nbLignesFusionnees + ' lignes regroupées en ' + toMerge.length + ' ligne(s). Vérifiez les quantités et descriptions obtenues.');
 }
 function lotTotal(lotKey){
   const items = currentData().lots[lotKey].items;
