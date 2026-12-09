@@ -177,7 +177,7 @@ a{color:var(--copper);}
   <div class="modal" style="max-width:500px;">
     <h3>Paramètres</h3>
     <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-faint);margin:2px 0 10px;">IA (Anthropic)</div>
-    <div class="field"><label>Modèle</label><input id="modelInput" placeholder="claude-sonnet-4-5-20250929"></div>
+    <div class="field"><label>Modèle</label><input id="modelInput" placeholder="claude-sonnet-5-5"></div>
     <div class="hint" style="margin-bottom:10px;">La clé API Anthropic est configurée une seule fois côté serveur (variable d'environnement) —
       elle n'est plus saisie ici et n'est jamais visible dans le navigateur.</div>
 
@@ -528,7 +528,7 @@ function loadState(){
     if(raw) return JSON.parse(raw);
   }catch(e){}
   return {
-    settings:{model:'claude-sonnet-4-5-20250929'},
+    settings:{model:'claude-sonnet-5-5'},
     clients:[], currentClientId:null, data:{}
   };
 }
@@ -599,7 +599,7 @@ async function loadFromServer(initial){
       const keepModel = state.settings && state.settings.model;
       state = json.data;
       if(!state.settings) state.settings = {};
-      if(!state.settings.model) state.settings.model = keepModel || 'claude-sonnet-4-5-20250929';
+      if(!state.settings.model) state.settings.model = keepModel || 'claude-sonnet-5-5';
       saveLocalOnly();
       ensureActiveLotValid();
       renderAll();
@@ -773,11 +773,11 @@ function renderTabs(){
    SETTINGS MODAL
    ========================================================= */
 function openSettingsModal(){
-  document.getElementById('modelInput').value = state.settings.model || 'claude-sonnet-4-5-20250929';
+  document.getElementById('modelInput').value = state.settings.model || 'claude-sonnet-5-5';
   document.getElementById('settingsModal').classList.add('show');
 }
 function saveSettings(){
-  state.settings.model = document.getElementById('modelInput').value.trim() || 'claude-sonnet-4-5-20250929';
+  state.settings.model = document.getElementById('modelInput').value.trim() || 'claude-sonnet-5-5';
   saveState();
   closeModal('settingsModal');
 }
@@ -816,8 +816,8 @@ function importAllData(){
       }
       const keepModel = state.settings && state.settings.model;
       state = imported;
-      if(!state.settings) state.settings = {model:'claude-sonnet-4-5-20250929'};
-      if(!state.settings.model) state.settings.model = keepModel || 'claude-sonnet-4-5-20250929';
+      if(!state.settings) state.settings = {model:'claude-sonnet-5-5'};
+      if(!state.settings.model) state.settings.model = keepModel || 'claude-sonnet-5-5';
       saveLocalOnly();
       closeModal('shareModal');
       activeLot = 'placo';
