@@ -520,7 +520,30 @@ const DEFAULT_CLAUSES = {
    ETAT / PERSISTANCE
    ========================================================= */
 const STORE_KEY = 'easychantier_metreur_v1';
+// L'identifiant du client actuellement affiche est PUREMENT LOCAL a ce navigateur : il n'est
+// jamais envoye au serveur ni fusionne avec les donnees partagees. Avant la v4.5, il faisait
+// partie de "state" et etait donc synchronise comme le reste : quelques secondes apres qu'un
+// collegue clique sur un autre client, VOTRE navigateur basculait silencieusement sur ce meme
+// client lors du polling. Chacun garde desormais sa propre selection, ce qui permet de
+// travailler sur deux clients differents en meme temps sans se marcher dessus.
+const CURRENT_CLIENT_KEY = 'easychantier_current_client_id';
+let currentClientId = localStorage.getItem(CURRENT_CLIENT_KEY) || null;
+function setCurrentClientId(id){
+  currentClientId = id || null;
+  try{ if(currentClientId) localStorage.setItem(CURRENT_CLIENT_KEY, currentClientId); else localStorage.removeItem(CURRENT_CLIENT_KEY); }catch(e){}
+}
+// Migration : avant la v4.5, le client actif etait stocke dans state.currentClientId (donc
+// synchronise). On la recupere une seule fois comme point de depart local si aucune
+// selection locale n'existe encore, puis on la retire de "state" pour qu'elle ne soit plus
+// jamais synchronisee.
+function migrateCurrentClientToLocal(s){
+  if(s && s.currentClientId){
+    if(!currentClientId) setCurrentClientId(s.currentClientId);
+    delete s.currentClientId;
+  }
+}
 let state = loadState();
+migrateCurrentClientToLocal(state);
 let activeLot = 'placo';
 
 function defaultLotData(){
@@ -569,7 +592,7 @@ function loadState(){
   }catch(e){}
   return {
     settings:{model:'claude-sonnet-5-5'},
-    clients:[], currentClientId:null, data:{}, catalog:{}
+    clients:[], data:{}, catalog:{}
   };
 }
 // Enregistre dans le navigateur (cache local) ET programme un envoi vers le serveur partage.
@@ -596,6 +619,11 @@ let applyingRemoteChange = false;
 let syncTimer = null;
 let pollTimer = null;
 let lastServerJSON = null;
+let lastServerState = null; // derniere version serveur connue (sert de base pour fusionner nos changements locaux avant un envoi)
+// Empeche un sondage (loadFromServer) et un envoi (pushToServer) de s'executer en meme temps
+// sur CE navigateur : les deux lisent/ecrivent lastServerState/state, et les faire courir en
+// parallele pourrait faire perdre la trace d'une modification locale pas encore confirmee.
+let syncBusy = false;
 
 function getWorkspacePassword(){ return localStorage.getItem(WORKSPACE_PW_KEY) || ''; }
 function setWorkspacePassword(pw){ localStorage.setItem(WORKSPACE_PW_KEY, pw); }
@@ -626,28 +654,49 @@ async function apiFetch(path, opts){
   return resp;
 }
 
+// Prepare les donnees brutes recues du serveur (migrations de format) avant toute fusion.
+function prepareServerData(d){
+  d = d || {settings:{}, clients:[], data:{}, catalog:{}};
+  migrateCatalogToGlobal(d);
+  migrateCurrentClientToLocal(d);
+  if(!d.settings) d.settings = {};
+  return d;
+}
 async function loadFromServer(initial){
+  if(syncBusy) return; // un envoi est deja en cours : on ne sonde pas par-dessus, le prochain sondage (~4s) rattrapera
+  syncBusy = true;
   updateCloudStatus('busy');
   try{
     const resp = await apiFetch('/api/state', {method:'GET'});
     if(!resp.ok) throw new Error('HTTP '+resp.status);
     const json = await resp.json();
-    const serverJSON = JSON.stringify(json.data || null);
-    if(json.data && serverJSON !== lastServerJSON){
-      lastServerJSON = serverJSON;
-      applyingRemoteChange = true;
-      const keepModel = state.settings && state.settings.model;
-      state = json.data;
-      migrateCatalogToGlobal(state);
-      if(!state.settings) state.settings = {};
-      if(!state.settings.model) state.settings.model = keepModel || 'claude-sonnet-5-5';
-      saveLocalOnly();
-      ensureActiveLotValid();
-      renderAll();
-      applyingRemoteChange = false;
-    } else if(!json.data && initial){
-      // Aucune donnee serveur encore presente : on pousse l'etat local actuel comme version initiale.
+    if(json.data){
+      const serverData = prepareServerData(json.data);
+      // On fusionne (voir mergeStates) plutot que de remplacer "state" tel quel : un simple
+      // sondage (lecture) ne doit JAMAIS ecraser une modification locale pas encore envoyee
+      // au serveur (ex: une ligne qu'on vient d'ajouter, dont l'envoi est encore en attente
+      // des ~900ms de debounce). La reference "dernier etat serveur connu" (lastServerState)
+      // devient la version BRUTE du serveur (pas notre fusion) : le serveur, lui, ne connait
+      // pas encore nos changements locaux pas encore envoyes.
+      const merged = mergeStates(serverData, state, lastServerState);
+      lastServerState = JSON.parse(JSON.stringify(serverData));
+      lastServerJSON = JSON.stringify(lastServerState);
+      if(!merged.settings.model) merged.settings.model = (state.settings && state.settings.model) || 'claude-sonnet-5-5';
+      if(JSON.stringify(merged) !== JSON.stringify(state)){
+        applyingRemoteChange = true;
+        state = merged;
+        if(state.clients && state.clients.length && !currentClientId) setCurrentClientId(state.clients[0].id);
+        saveLocalOnly();
+        ensureActiveLotValid();
+        renderAll();
+        applyingRemoteChange = false;
+      }
+    } else if(initial){
+      // Aucune donnee serveur encore presente : on pousse l'etat local actuel comme version
+      // initiale. On relache le verrou avant, puisque pushToServer le reprend lui-meme.
+      syncBusy = false;
       await pushToServer();
+      return;
     }
     updateCloudStatus('ok');
   }catch(err){
@@ -655,6 +704,8 @@ async function loadFromServer(initial){
       console.error('[EasyChantier] loadFromServer a échoué :', err);
       updateCloudStatus('err','Erreur : ' + err.message);
     }
+  }finally{
+    syncBusy = false;
   }
 }
 
@@ -663,18 +714,113 @@ function scheduleSync(){
   clearTimeout(syncTimer);
   syncTimer = setTimeout(pushToServer, 900);
 }
+// Fusionne la version serveur la plus recente (qui peut contenir les changements tout
+// frais d'un collegue, par exemple sur un autre client) avec nos changements locaux, au
+// lieu d'ecraser betement tout le document. "baseline" est le dernier etat serveur connu de
+// CE navigateur (avant nos modifications en cours) : on ne retient la version locale d'une
+// zone de donnees (parametres, liste clients, donnees d'un client, catalogue d'un lot) que
+// si elle differe de cette baseline, sinon on garde la version serveur. Sans cette fusion,
+// deux personnes travaillant au meme moment sur deux clients differents finiraient par
+// s'ecraser mutuellement les donnees a chaque synchronisation.
+function mergeStates(server, local, baseline){
+  baseline = baseline || {};
+  server = server || {settings:{}, clients:[], data:{}, catalog:{}};
+  local = local || {settings:{}, clients:[], data:{}, catalog:{}};
+  const merged = {};
+
+  merged.settings = (JSON.stringify(local.settings||{}) !== JSON.stringify(baseline.settings||{}))
+    ? Object.assign({}, server.settings, local.settings)
+    : Object.assign({}, server.settings);
+
+  // Liste des clients : base = serveur (source de verite pour les clients crees/supprimes
+  // par un collegue), puis on applique les creations/renommages faits localement.
+  const byId = {};
+  (server.clients||[]).forEach(c=>{ byId[c.id] = c; });
+  (local.clients||[]).forEach(c=>{
+    const base = (baseline.clients||[]).find(b=>b.id===c.id);
+    if(!base || JSON.stringify(base)!==JSON.stringify(c)) byId[c.id] = c;
+  });
+  (baseline.clients||[]).forEach(b=>{
+    const stillLocal = (local.clients||[]).some(c=>c.id===b.id);
+    if(!stillLocal) delete byId[b.id]; // suppression faite localement : on la respecte
+  });
+  merged.clients = Object.values(byId);
+
+  // Donnees par client : version serveur par defaut (peut contenir les modifications d'un
+  // collegue sur un AUTRE client), ecrasee par la version locale uniquement pour les clients
+  // reellement modifies localement depuis la derniere synchronisation.
+  merged.data = Object.assign({}, server.data);
+  Object.keys(local.data||{}).forEach(id=>{
+    const baseStr = JSON.stringify((baseline.data||{})[id] || null);
+    const localStr = JSON.stringify(local.data[id]);
+    if(baseStr !== localStr) merged.data[id] = local.data[id];
+  });
+  Object.keys(merged.data).forEach(id=>{ if(!byId[id]) delete merged.data[id]; });
+
+  // Catalogue produits (global, par lot) : meme principe, cle de lot par cle de lot.
+  merged.catalog = Object.assign({}, server.catalog);
+  Object.keys(local.catalog||{}).forEach(key=>{
+    const baseStr = JSON.stringify((baseline.catalog||{})[key] || null);
+    const localStr = JSON.stringify(local.catalog[key]);
+    if(baseStr !== localStr) merged.catalog[key] = local.catalog[key];
+  });
+
+  return merged;
+}
 async function pushToServer(){
+  if(syncBusy){ setTimeout(pushToServer, 300); return; } // un sondage est en cours : on reessaie un peu plus tard plutot que de courir en parallele
+  syncBusy = true;
   updateCloudStatus('busy');
   try{
-    const resp = await apiFetch('/api/state', {method:'PUT', body: JSON.stringify({data: state})});
-    if(!resp.ok) throw new Error('HTTP '+resp.status);
-    lastServerJSON = JSON.stringify(state);
+    // On recupere la version serveur la plus fraiche juste avant d'envoyer, pour y fusionner
+    // nos changements locaux (voir mergeStates) plutot que d'ecraser tout le document. Fenetre
+    // de course residuelle : quelqu'un d'autre pourrait ecrire PILE entre notre lecture et
+    // notre ecriture. On verifie apres coup (un GET de controle) et on refait une fusion
+    // fraiche si c'est arrive, jusqu'a 3 tentatives - en usage reel (deux personnes qui tapent,
+    // pas un test automatise qui force la simultaneite), une seule tentative suffit presque
+    // toujours.
+    let merged = null;
+    for(let attempt=1; attempt<=3; attempt++){
+      const getResp = await apiFetch('/api/state', {method:'GET'});
+      if(!getResp.ok) throw new Error('HTTP '+getResp.status);
+      const getJson = await getResp.json();
+      const serverState = prepareServerData(getJson.data);
+      merged = mergeStates(serverState, state, lastServerState);
+      if(!merged.settings.model) merged.settings.model = (state.settings && state.settings.model) || 'claude-sonnet-5-5';
+      const mergedJSON = JSON.stringify(merged);
+      const putResp = await apiFetch('/api/state', {method:'PUT', body: JSON.stringify({data: merged})});
+      if(!putResp.ok) throw new Error('HTTP '+putResp.status);
+      if(attempt===3) break; // derniere tentative : on accepte le resultat tel quel
+      const verifyResp = await apiFetch('/api/state', {method:'GET'});
+      const verifyJson = verifyResp.ok ? await verifyResp.json() : null;
+      if(verifyJson && JSON.stringify(verifyJson.data)===mergedJSON) break; // personne n'a ecrit entre-temps : confirme
+      // quelqu'un a ecrit juste apres notre lecture : on recommence avec cette version plus fraiche
+    }
+    // Cette fois, le serveur possede bel et bien exactement "merged" (on vient de le lui
+    // envoyer) : c'est donc lui, et seulement apres ce succes, qui devient la nouvelle
+    // reference "dernier etat serveur connu".
+    lastServerState = JSON.parse(JSON.stringify(merged));
+    lastServerJSON = JSON.stringify(lastServerState);
+    // Si la fusion a integre des changements faits ailleurs (un autre client modifie par un
+    // collegue, un produit de catalogue ajoute entre-temps...), on les reflete tout de suite
+    // dans l'app plutot que d'attendre le prochain sondage (~4s).
+    if(JSON.stringify(state) !== lastServerJSON){
+      applyingRemoteChange = true;
+      state = merged;
+      if(state.clients && state.clients.length && !currentClientId) setCurrentClientId(state.clients[0].id);
+      saveLocalOnly();
+      ensureActiveLotValid();
+      renderAll();
+      applyingRemoteChange = false;
+    }
     updateCloudStatus('ok');
   }catch(err){
     if(!/Non autorisé/.test(err.message||'')){
       console.error('[EasyChantier] pushToServer a échoué :', err);
       updateCloudStatus('err','Échec d\'envoi : ' + err.message);
     }
+  }finally{
+    syncBusy = false;
   }
 }
 function startPolling(){
@@ -707,11 +853,11 @@ async function startApp(){
   startPolling();
 }
 
-function currentClient(){ return state.clients.find(c=>c.id===state.currentClientId); }
+function currentClient(){ return state.clients.find(c=>c.id===currentClientId); }
 function currentData(){
-  if(!state.currentClientId) return null;
-  if(!state.data[state.currentClientId]) state.data[state.currentClientId] = newClientData();
-  const d = state.data[state.currentClientId];
+  if(!currentClientId) return null;
+  if(!state.data[currentClientId]) state.data[currentClientId] = newClientData();
+  const d = state.data[currentClientId];
   // migration : anciens clients crees avant l'introduction des lots personnalisables
   if(!d.lotDefs) d.lotDefs = DEFAULT_LOTS.map(l=>({...l})).filter(l=>d.lots && d.lots[l.key]);
   // migration : anciens clients crees avant l'introduction de la bibliotheque de clauses CCTP
@@ -740,13 +886,13 @@ function renderClientSelect(){
   state.clients.forEach(c=>{
     const opt = document.createElement('option');
     opt.value = c.id; opt.textContent = c.nom;
-    if(c.id===state.currentClientId) opt.selected = true;
+    if(c.id===currentClientId) opt.selected = true;
     sel.appendChild(opt);
   });
 }
 function onClientChange(){
-  state.currentClientId = document.getElementById('clientSelect').value;
-  saveState();
+  // Purement local : ne declenche plus d'envoi au serveur (voir setCurrentClientId).
+  setCurrentClientId(document.getElementById('clientSelect').value);
   ensureActiveLotValid();
   renderAll();
 }
@@ -770,7 +916,7 @@ function createClient(){
   const id = 'c_' + Date.now();
   state.clients.push({id, nom, adresse});
   state.data[id] = newClientData();
-  state.currentClientId = id;
+  setCurrentClientId(id);
   saveState();
   closeModal('clientModal');
   renderAll();
@@ -781,7 +927,7 @@ function deleteCurrentClient(){
   if(!confirm('Supprimer le client "'+c.nom+'" et toutes ses données ? Cette action est irréversible.')) return;
   state.clients = state.clients.filter(x=>x.id!==c.id);
   delete state.data[c.id];
-  state.currentClientId = state.clients.length ? state.clients[0].id : null;
+  setCurrentClientId(state.clients.length ? state.clients[0].id : null);
   saveState();
   renderAll();
 }
@@ -884,7 +1030,7 @@ function renderAll(){
 function renderMain(){
   const wrap = document.getElementById('mainWrap');
   wrap.innerHTML = '';
-  if(!state.currentClientId){
+  if(!currentClientId){
     wrap.innerHTML = '<div class="card"><div class="empty">Créez ou sélectionnez un client pour commencer.<br>Cliquez sur <b>+ Client</b> en haut de l\'écran.</div></div>';
     return;
   }
@@ -1328,7 +1474,7 @@ function slugify(s){
     .replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'') || 'lot';
 }
 function openLotsModal(){
-  if(!state.currentClientId){ alert('Sélectionnez ou créez d\'abord un client (bouton + Client en haut de l\'écran).'); return; }
+  if(!currentClientId){ alert('Sélectionnez ou créez d\'abord un client (bouton + Client en haut de l\'écran).'); return; }
   document.getElementById('lotsModalClientName').textContent = currentClient().nom;
   document.getElementById('newLotNom').value='';
   document.getElementById('newLotUnite').value='';
@@ -1574,7 +1720,7 @@ function escapeAttr(s){ return escapeHtml(s).replace(/"/g,'&quot;'); }
 (function init(){
   const logoEl = document.getElementById('brandLogo');
   if(logoEl) logoEl.src = LOGO_DATA_URL;
-  if(state.clients.length && !state.currentClientId) state.currentClientId = state.clients[0].id;
+  if(state.clients.length && !currentClientId) setCurrentClientId(state.clients[0].id);
   renderAll();
   ensureWorkspacePassword();
 })();
